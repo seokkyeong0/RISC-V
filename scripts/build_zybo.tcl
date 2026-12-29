@@ -17,6 +17,9 @@ opt_design
 place_design
 phys_opt_design
 route_design
+if {[get_property SLACK [get_timing_paths -setup]] < 0} {
+    phys_opt_design -directive AggressiveExplore
+}
 write_checkpoint -force routed.dcp
 report_utilization    -file util.rpt
 report_timing_summary -file timing.rpt
@@ -26,6 +29,14 @@ report_cdc            -file cdc.rpt
 set wns [get_property SLACK [get_timing_paths -setup]]
 set whs [get_property SLACK [get_timing_paths -hold]]
 puts "WNS = $wns ns, WHS = $whs ns"
-if {$wns < 0 || $whs < 0} { error "timing not met, see $out/timing.rpt" }
+if {$wns < 0 || $whs < 0} {
+    # One line per failing path: slack, logic levels, start point, end point
+    foreach type {setup hold} {
+        foreach p [get_timing_paths -$type -max_paths 10 -slack_lesser_than 0] {
+            puts "$type  [get_property SLACK $p]  [get_property LOGIC_LEVELS $p]  [get_property STARTPOINT_PIN $p] -> [get_property ENDPOINT_PIN $p]"
+        }
+    }
+    error "timing not met, see $out/timing.rpt"
+}
 write_bitstream -force zybo_z7_top.bit
 puts "Bitstream: $out/zybo_z7_top.bit"

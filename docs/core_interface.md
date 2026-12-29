@@ -37,7 +37,7 @@ RV32I 5단 파이프라인(IF-ID-EX-MEM-WB), 단일 이슈, in-order. RTL은 `rt
 
 | 항목 | 동작 | 손실 사이클 |
 |---|---|---|
-| ALU 결과 의존 | EX/MEM, MEM/WB에서 EX로 포워딩, WB에서 ID로 바이패스 | 0 |
+| ALU 결과 의존 | EX/MEM, MEM/WB에서 EX로 포워딩(선택 신호는 ID에서 미리 계산), WB에서 ID로 바이패스 | 0 |
 | load-use | 스톨 후 포워딩 (store data 포함) | 1 |
 | taken 분기, JAL, JALR | EX에서 판정하고 IF, ID를 플러시 [가정] | 2 |
 | not-taken 분기 | not-taken 예측 | 0 |
