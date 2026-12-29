@@ -230,6 +230,8 @@ module tb_rv32i_core;
         ev_loaduse=0, ev_redirect=0, ev_wait=0, ev_wait_fwd_wb=0, ev_wait_redirect=0,
         ev_back2back=0;
     logic p_done = 1'b0;
+    logic [4:0] ex_rs1;                 // rs1 of the instruction in EX
+    always @(posedge clk) if (!dut.stall_all) ex_rs1 <= dut.id_rs1;
 
     task automatic check_transfer;      // against the last iss_step
         if (t_rp == t_wp) fail($sformatf("no data transfer for memory instruction at pc %08x", wb_pc));
@@ -275,7 +277,7 @@ module tb_rv32i_core;
                 if (dut.fwd_b == 2 && dut.ex_is_branch) ev_fwd_mem_b++;
                 if (dut.fwd_a == 1 && dut.ex_is_branch) ev_fwd_wb_a++;
                 if (dut.fwd_b == 1 && dut.ex_is_store)  ev_fwd_wb_b++;
-                if (dut.fwd_a == 2 && dut.wb_valid && dut.wb_rd_we && dut.wb_rd == dut.ex_rs1) ev_both++;
+                if (dut.fwd_a == 2 && dut.wb_valid && dut.wb_rd_we && dut.wb_rd == ex_rs1) ev_both++;
                 if (dut.stall_all && dut.fwd_a == 1) ev_wait_fwd_wb++;
                 if (dut.stall_all && dut.ex_redirect) ev_wait_redirect++;
                 if (dut.ex_redirect && !dut.stall_all) ev_redirect++;

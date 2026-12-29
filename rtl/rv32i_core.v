@@ -52,7 +52,7 @@ module rv32i_core #(
     // Pipeline control
     wire        stall_all, stall_front;
     wire        flush_if_id, flush_id_ex, flush_ex_mem;
-    wire [1:0]  fwd_a, fwd_b;
+    wire [1:0]  id_fwd_a, id_fwd_b;
     wire        ex_trap, ex_redirect;
     wire [31:0] ex_target;
     wire        mem_wait, mem_fault;
@@ -121,7 +121,8 @@ module rv32i_core #(
     // ID/EX
     reg         ex_valid;
     reg  [31:0] ex_pc, ex_rs1_data, ex_rs2_data, ex_imm;
-    reg  [4:0]  ex_rs1, ex_rs2, ex_rd;
+    reg  [4:0]  ex_rd;
+    reg  [1:0]  fwd_a, fwd_b;    // operand sources, chosen in ID
     reg  [2:0]  ex_funct3;
     reg  [3:0]  ex_alu_op;
     reg         ex_alu_a_pc, ex_alu_b_imm, ex_rd_we;
@@ -138,8 +139,8 @@ module rv32i_core #(
             ex_rs1_data  <= id_rs1_data;
             ex_rs2_data  <= id_rs2_data;
             ex_imm       <= id_imm;
-            ex_rs1       <= id_rs1;
-            ex_rs2       <= id_rs2;
+            fwd_a        <= id_fwd_a;
+            fwd_b        <= id_fwd_b;
             ex_rd        <= id_instr[11:7];
             ex_funct3    <= id_instr[14:12];
             ex_alu_op    <= id_alu_op;
@@ -189,11 +190,14 @@ module rv32i_core #(
     wire ex_misaligned = ((ex_funct3[1:0] == 2'b01) && ex_maddr[0]) ||
                          ((ex_funct3[1:0] == 2'b10) && (ex_maddr != 2'b00));
     wire ex_target_mis = ex_taken && ex_target[1];
-    wire ex_exc = ex_illegal || ex_is_ecall || ex_is_ebreak || ex_target_mis ||
-                  ((ex_is_load || ex_is_store) && ex_misaligned);
+    wire ex_exc_op = ex_illegal || ex_is_ecall || ex_is_ebreak ||
+                     ((ex_is_load || ex_is_store) && ex_misaligned);
+    wire ex_exc    = ex_exc_op || ex_target_mis;
 
+    // A misaligned target also redirects, which is harmless because the core
+    // halts. This keeps the target adder out of the redirect and flush paths.
     assign ex_trap     = ex_valid && ex_exc;
-    assign ex_redirect = ex_valid && ex_taken && !ex_exc;
+    assign ex_redirect = ex_valid && ex_taken;
 
     wire [3:0] ex_cause = ex_illegal   ? CAUSE_ILLEGAL :
                           ex_is_ecall  ? CAUSE_ECALL_M :
@@ -280,12 +284,11 @@ module rv32i_core #(
         .id_valid(id_valid), .id_use_rs1(id_use_rs1), .id_use_rs2(id_use_rs2),
         .id_rs1(id_rs1), .id_rs2(id_rs2),
         .ex_valid(ex_valid), .ex_is_load(ex_is_load),
-        .ex_rs1(ex_rs1), .ex_rs2(ex_rs2), .ex_rd(ex_rd),
-        .ex_kill_younger(ex_redirect || ex_trap),
+        .ex_rd_we(ex_valid && ex_rd_we), .ex_rd(ex_rd),
+        .ex_kill_younger(ex_redirect || (ex_valid && ex_exc_op)),
         .mem_rd_we(mem_valid && mem_rd_we), .mem_rd(mem_rd),
         .mem_wait(mem_wait), .mem_fault(mem_fault),
-        .wb_rd_we(wb_valid && wb_rd_we), .wb_rd(wb_rd),
-        .fwd_a(fwd_a), .fwd_b(fwd_b),
+        .id_fwd_a(id_fwd_a), .id_fwd_b(id_fwd_b),
         .stall_all(stall_all), .stall_front(stall_front),
         .flush_if_id(flush_if_id), .flush_id_ex(flush_id_ex),
         .flush_ex_mem(flush_ex_mem)

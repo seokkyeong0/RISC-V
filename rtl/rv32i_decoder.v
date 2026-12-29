@@ -105,8 +105,10 @@ module rv32i_decoder (
             default: illegal = 1'b1;
         endcase
 
-        if (illegal) begin              // no side effects, no false hazards
-            use_rs1 = 1'b0; use_rs2 = 1'b0; rd_we = 1'b0;
+        // No side effects. use_rs1/use_rs2 stay as they are: a needless load-use
+        // stall before the trap is harmless and the fetch enable stays short.
+        if (illegal) begin
+            rd_we = 1'b0;
             is_load = 1'b0; is_store = 1'b0; is_branch = 1'b0;
             is_jal = 1'b0; is_jalr = 1'b0;
         end
