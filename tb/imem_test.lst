@@ -1,0 +1,13 @@
+// Listing of imem_test.hex (address, word, assembly). For reading only.
+00: 00500093  addi x1, x0, 5
+04: 00300113  addi x2, x0, 3
+08: 002081b3  add  x3, x1, x2
+0c: 40208233  sub  x4, x1, x2
+10: 0020f2b3  and  x5, x1, x2
+14: 0020e333  or   x6, x1, x2
+18: 00302023  sw   x3, 0(x0)
+1c: 00002383  lw   x7, 0(x0)
+20: 00738463  beq  x7, x7, +8
+24: fff00413  addi x8, x0, -1   (skipped)
+28: 123454b7  lui  x9, 0x12345
+2c: 0000006f  jal  x0, 0
