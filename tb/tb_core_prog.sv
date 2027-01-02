@@ -16,6 +16,7 @@ module tb_core_prog;
         .dmem_req, .dmem_we, .dmem_size, .dmem_addr, .dmem_wdata,
         .dmem_rdata(ready ? ram[dmem_addr[11:2]] : 32'hDEAD_BEEF),
         .dmem_ready(ready), .dmem_err(dmem_addr[31:12] != 20'h2_0000),
+        .irq_timer(1'b0), .irq_external(1'b0),
         .halted, .trap_cause, .trap_pc);
     imem #(.INIT_FILE("sw/prog.hex")) u_imem (.clk, .imem_en, .imem_addr, .imem_rdata);
 

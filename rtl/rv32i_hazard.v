@@ -17,7 +17,8 @@ module rv32i_hazard (
     input  wire       ex_is_load,
     input  wire       ex_rd_we,         // valid, writes rd
     input  wire [4:0] ex_rd,
-    input  wire       ex_kill_younger,  // taken branch, jump or trap in EX
+    input  wire       ex_kill_younger,  // taken branch, jump, trap or MRET in EX
+    input  wire       sys_redirect,     // PC is being set to a trap handler or mepc
     // MEM
     input  wire       mem_rd_we,        // valid, writes rd
     input  wire [4:0] mem_rd,
@@ -49,11 +50,12 @@ module rv32i_hazard (
 
     assign stall_all    = mem_wait;
     assign flush_ex_mem = mem_fault;
-    assign flush_if_id  = mem_fault || ex_kill_younger;
+    assign flush_if_id  = mem_fault || ex_kill_younger || sys_redirect;
     assign flush_id_ex  = mem_fault || ex_kill_younger || load_use;
     // Not gated with flush_if_id, to keep the branch compare out of the fetch
-    // enable. Both can only be true when a load in EX traps or MEM faults, and
-    // then the core halts and the held fetch is never used.
+    // enable. Both can only be true when a load in EX traps, is interrupted, or
+    // MEM faults; then the held fetch is never used, because the next cycle has
+    // no load in EX and sets the PC (or the core has halted).
     assign stall_front  = mem_wait || load_use;
 endmodule
 

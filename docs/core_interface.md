@@ -20,9 +20,11 @@ RV32I 5단 파이프라인(IF-ID-EX-MEM-WB), 단일 이슈, in-order. RTL은 `rt
 | `dmem_rdata` | in | 32 | 정렬된 워드 전체. 레인 선택과 부호 확장은 코어가 함 |
 | `dmem_ready` | in | 1 | 버스 wait 입력. 0인 동안 파이프라인 전체가 정지 |
 | `dmem_err` | in | 1 | `dmem_ready=1`인 사이클에만 유효 |
-| `halted` | out | 1 | 트랩으로 정지. 리셋까지 유지 |
-| `trap_cause` | out | 4 | RISC-V `mcause` 예외 코드 |
-| `trap_pc` | out | 32 | 트랩을 일으킨 명령의 PC |
+| `irq_timer` | in | 1 | 타이머 인터럽트 요청. 레벨, `clk`에 동기 |
+| `irq_external` | in | 1 | 외부(UART) 인터럽트 요청. 레벨, `clk`에 동기 |
+| `halted` | out | 1 | 핸들러 없이(`mtvec`=0) 트랩이 나서 정지. 리셋까지 유지 |
+| `trap_cause` | out | 4 | `mcause[3:0]` |
+| `trap_pc` | out | 32 | `mepc`. 정지했을 때는 트랩을 일으킨 명령의 PC |
 
 파라미터: `RESET_PC` (기본 `0x0000_0000`) [가정]
 
@@ -41,18 +43,19 @@ RV32I 5단 파이프라인(IF-ID-EX-MEM-WB), 단일 이슈, in-order. RTL은 `rt
 | load-use | 스톨 후 포워딩 (store data 포함) | 1 |
 | taken 분기, JAL, JALR | EX에서 판정하고 IF, ID를 플러시 [가정] | 2 |
 | not-taken 분기 | not-taken 예측 | 0 |
+| 트랩 진입, `mret` | EX에서 판정하고 다음 사이클에 PC를 바꿈 | 3 |
 | 데이터 포트 wait | WB를 포함한 전체 정지 | wait 수 |
 
 명령어 메모리의 출력 레지스터가 IF/ID의 명령어 필드 역할을 합니다. IF/ID에는 PC와 valid만 있습니다.
 
-## 예외 [가정]
+## 예외와 인터럽트
 
-CSR, 트랩 핸들러, 인터럽트는 없습니다. 아래 경우 코어는 정밀하게 정지합니다. 앞선 명령은 모두 완료되고 뒤따르는 명령은 효과가 없습니다.
+인터럽트, CSR, 트랩 진입과 복귀는 [interrupts.md](interrupts.md)에 있습니다. 트랩은 정밀합니다. 앞선 명령은 모두 완료되고 뒤따르는 명령은 효과가 없습니다. `mtvec`이 0이면 핸들러로 가는 대신 코어가 정지합니다. 예외 코드는 다음과 같습니다.
 
 | `trap_cause` | 원인 |
 |---|---|
 | 0 | 4바이트 정렬이 아닌 분기/점프 목적지 |
-| 2 | illegal instruction (CSR 명령, FENCE.I, M 확장 포함) |
+| 2 | illegal instruction (없는 CSR, FENCE.I, M 확장 포함) |
 | 3 / 11 | EBREAK / ECALL |
 | 4 / 6 | 비정렬 load / store (버스로 나가지 않음) |
 | 5 / 7 | load / store 버스 에러 (`dmem_err`) |
@@ -62,7 +65,6 @@ FENCE는 NOP입니다. 레지스터 파일은 리셋되지 않으므로 소프�
 ## 제약
 
 - 데이터 포트로 Instruction Memory를 읽을 수 없습니다. `.rodata`와 `.data` 초기값은 코드로 만들어야 합니다.
-- Timer/UART 인터럽트를 받으려면 CSR과 트랩 처리가 추가되어야 합니다. 지금은 폴링만 가능합니다.
 
 ## 시뮬레이션
 
