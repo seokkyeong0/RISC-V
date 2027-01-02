@@ -68,7 +68,7 @@ STATUS: [0] TX FIFO에 자리 있음, [1] 송신 완전히 끝남, [2] 수신 �
 - `irq`는 레벨이며 (RX_IRQ_EN이고 수신 데이터 있음) 또는 (TX_IRQ_EN이고 TX FIFO 비어 있음)입니다.
 - RXDATA는 읽기만 해도 상태가 바뀝니다. [7:0] 레인을 포함하지 않는 바이트 읽기는 데이터를 빼지 않습니다.
 
-Timer와 UART의 `irq` 출력은 CPU에 인터럽트가 없으면 연결하지 않아도 되고, STATUS 폴링으로 쓸 수 있습니다.
+Timer와 UART의 `irq` 출력은 CPU 인터럽트로 연결됩니다([interrupts.md](interrupts.md)). IRQ_EN을 켜지 않으면 STATUS 폴링으로도 쓸 수 있습니다.
 
 ## 시뮬레이션과 합성
 

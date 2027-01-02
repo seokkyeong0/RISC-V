@@ -6,9 +6,11 @@
 //  - Predict not-taken; branches and jumps resolve in EX (2-cycle penalty).
 //  - The instruction memory's output register serves as the IF/ID instruction
 //    register: a fetch presented in IF returns its data in ID.
-//  - No CSRs and no trap handler. ECALL, EBREAK, illegal instructions,
-//    misaligned accesses/targets and data bus errors stop the core precisely:
-//    all older instructions complete, none younger has any effect, and
+//  - Machine-mode traps (rv32i_csr): exceptions and the timer and external
+//    interrupts are precise. All older instructions complete, the trapping or
+//    interrupted one and everything younger has no effect, and the core jumps
+//    to mtvec. Interrupts are attached to the instruction in EX.
+//  - While mtvec is 0 there is no handler: a trap then stops the core, and
 //    halted/trap_cause/trap_pc hold until reset.
 // ---------------------------------------------------------------------------
 `timescale 1ns / 1ps
@@ -35,10 +37,14 @@ module rv32i_core #(
     input  wire        dmem_ready,
     input  wire        dmem_err,     // sampled with dmem_ready
 
+    // Interrupt requests: level, synchronous to clk, held until serviced
+    input  wire        irq_timer,
+    input  wire        irq_external,
+
     // Status
-    output reg         halted,
-    output reg  [3:0]  trap_cause,   // RISC-V mcause exception codes
-    output reg  [31:0] trap_pc
+    output wire        halted,
+    output wire [3:0]  trap_cause,   // mcause[3:0]
+    output wire [31:0] trap_pc       // mepc
 );
     localparam [3:0] CAUSE_IADDR_MISALIGNED = 4'd0,
                      CAUSE_ILLEGAL          = 4'd2,
@@ -54,8 +60,11 @@ module rv32i_core #(
     wire        flush_if_id, flush_id_ex, flush_ex_mem;
     wire [1:0]  id_fwd_a, id_fwd_b;
     wire        ex_trap, ex_redirect;
-    wire [31:0] ex_target;
+    wire [31:2] ex_target;
     wire        mem_wait, mem_fault;
+    wire        irq_pending;
+    wire        sys_redirect;       // cycle after a trap or MRET left EX; EX is empty
+    wire [31:0] sys_target;
 
     // ---------------------------------------------------------------- IF ---
     reg [31:0] pc;
@@ -70,7 +79,8 @@ module rv32i_core #(
 
     always @(posedge clk or negedge rst_n)
         if (!rst_n)                          pc <= {RESET_PC[31:2], 2'b00};
-        else if (!stall_all && ex_redirect)  pc <= ex_target;
+        else if (sys_redirect)               pc <= sys_target;
+        else if (!stall_all && ex_redirect)  pc <= {ex_target, 2'b00};
         else if (imem_en)                    pc <= pc + 32'd4;
 
     // IF/ID (the instruction itself is held by the instruction memory)
@@ -98,6 +108,7 @@ module rv32i_core #(
     wire        id_alu_a_pc, id_alu_b_imm, id_use_rs1, id_use_rs2, id_rd_we;
     wire        id_is_load, id_is_store, id_is_branch, id_is_jal, id_is_jalr;
     wire        id_is_lui, id_is_ecall, id_is_ebreak, id_illegal;
+    wire        id_is_csr, id_csr_we, id_is_mret;
 
     rv32i_decoder u_decoder (
         .instr(id_instr), .imm(id_imm), .alu_op(id_alu_op),
@@ -105,7 +116,9 @@ module rv32i_core #(
         .use_rs1(id_use_rs1), .use_rs2(id_use_rs2), .rd_we(id_rd_we),
         .is_load(id_is_load), .is_store(id_is_store), .is_branch(id_is_branch),
         .is_jal(id_is_jal), .is_jalr(id_is_jalr), .is_lui(id_is_lui),
-        .is_ecall(id_is_ecall), .is_ebreak(id_is_ebreak), .illegal(id_illegal)
+        .is_ecall(id_is_ecall), .is_ebreak(id_is_ebreak),
+        .is_csr(id_is_csr), .csr_we(id_csr_we), .is_mret(id_is_mret),
+        .illegal(id_illegal)
     );
 
     reg         wb_valid, wb_rd_we;
@@ -128,6 +141,8 @@ module rv32i_core #(
     reg         ex_alu_a_pc, ex_alu_b_imm, ex_rd_we;
     reg         ex_is_load, ex_is_store, ex_is_branch, ex_is_jal, ex_is_jalr;
     reg         ex_is_lui, ex_is_ecall, ex_is_ebreak, ex_illegal;
+    reg         ex_is_csr, ex_csr_we, ex_is_mret;
+    reg  [4:0]  ex_zimm;         // rs1 field: immediate of CSRRWI/SI/CI
 
     always @(posedge clk or negedge rst_n)
         if (!rst_n)          ex_valid <= 1'b0;
@@ -156,6 +171,10 @@ module rv32i_core #(
             ex_is_ecall  <= id_is_ecall;
             ex_is_ebreak <= id_is_ebreak;
             ex_illegal   <= id_illegal;
+            ex_is_csr    <= id_is_csr;
+            ex_csr_we    <= id_csr_we;
+            ex_is_mret   <= id_is_mret;
+            ex_zimm      <= id_rs1;
         end
 
     // ---------------------------------------------------------------- EX ---
@@ -183,20 +202,26 @@ module rv32i_core #(
     /* verilator lint_off UNUSEDSIGNAL */   // bit 0 is dropped (JALR rule)
     wire [31:0] ex_target_sum = (ex_is_jalr ? ex_a : ex_pc) + ex_imm;
     /* verilator lint_on UNUSEDSIGNAL */
-    assign ex_target = {ex_target_sum[31:1], 1'b0};
+    assign ex_target = ex_target_sum[31:2];       // bit 1 set: ex_target_mis
 
     // Traps detected in EX (mutually exclusive by instruction type)
     wire [1:0] ex_maddr = ex_a[1:0] + ex_imm[1:0];
     wire ex_misaligned = ((ex_funct3[1:0] == 2'b01) && ex_maddr[0]) ||
                          ((ex_funct3[1:0] == 2'b10) && (ex_maddr != 2'b00));
-    wire ex_target_mis = ex_taken && ex_target[1];
+    wire ex_target_mis = ex_taken && ex_target_sum[1];
     wire ex_exc_op = ex_illegal || ex_is_ecall || ex_is_ebreak ||
                      ((ex_is_load || ex_is_store) && ex_misaligned);
     wire ex_exc    = ex_exc_op || ex_target_mis;
 
-    // A misaligned target also redirects, which is harmless because the core
-    // halts. This keeps the target adder out of the redirect and flush paths.
-    assign ex_trap     = ex_valid && ex_exc;
+    // An interrupt takes the place of the instruction in EX, which has had no
+    // effect yet: mepc points to it and it runs after MRET. It wins over an
+    // exception of that instruction.
+    wire ex_irq    = ex_valid && irq_pending;
+
+    // A misaligned target or an interrupted jump also redirects, which is
+    // harmless: sys_redirect overrides the PC in the next cycle. This keeps the
+    // target adder out of the redirect and flush paths.
+    assign ex_trap     = ex_valid && (ex_exc || irq_pending);
     assign ex_redirect = ex_valid && ex_taken;
 
     wire [3:0] ex_cause = ex_illegal   ? CAUSE_ILLEGAL :
@@ -205,13 +230,34 @@ module rv32i_core #(
                           ex_is_load   ? CAUSE_LOAD_MISALIGNED :
                           ex_is_store  ? CAUSE_STORE_MISALIGNED : CAUSE_IADDR_MISALIGNED;
 
+    wire [31:0] csr_rdata;
     wire [31:0] ex_result = (ex_is_jal || ex_is_jalr) ? ex_pc + 32'd4 :
-                            ex_is_lui                 ? ex_imm : ex_alu_y;
+                            ex_is_lui                 ? ex_imm :
+                            ex_is_csr                 ? csr_rdata : ex_alu_y;
+
+    // CSRs. mem_fault is a trap of the older instruction in MEM. When any trap
+    // occurs, rv32i_csr ignores the CSR write or MRET in EX in the same cycle.
+    wire        ex_done   = ex_valid && !stall_all;
+    wire [3:0]  mem_cause = mem_is_store ? CAUSE_STORE_FAULT : CAUSE_LOAD_FAULT;
+
+    rv32i_csr u_csr (
+        .clk(clk), .rst_n(rst_n),
+        .irq_timer(irq_timer), .irq_external(irq_external), .irq_pending(irq_pending),
+        .addr(ex_imm[11:0]), .rdata(csr_rdata), .we(ex_done && ex_csr_we),
+        .op(ex_funct3[1:0]), .operand(ex_funct3[2] ? {27'b0, ex_zimm} : ex_a),
+        .trap_valid(!stall_all && (mem_fault || ex_trap)),
+        .trap_is_irq(!mem_fault && ex_irq),
+        .trap_exc_cause(mem_fault ? mem_cause : ex_cause),
+        .trap_epc(mem_fault ? mem_pc : ex_pc),
+        .mret_valid(ex_done && ex_is_mret),
+        .redirect(sys_redirect), .redirect_pc(sys_target),
+        .halted(halted), .cause_code(trap_cause), .epc(trap_pc)
+    );
 
     // EX/MEM
     always @(posedge clk or negedge rst_n)
         if (!rst_n)          mem_valid <= 1'b0;
-        else if (!stall_all) mem_valid <= ex_valid && !ex_exc && !flush_ex_mem;
+        else if (!stall_all) mem_valid <= ex_valid && !ex_exc && !irq_pending && !flush_ex_mem;
 
     always @(posedge clk)
         if (!stall_all) begin
@@ -261,31 +307,14 @@ module rv32i_core #(
             wb_data  <= mem_is_load ? load_data : mem_result;
         end
 
-    // --------------------------------------------------------- trap/halt ---
-    always @(posedge clk or negedge rst_n)
-        if (!rst_n) begin
-            halted     <= 1'b0;
-            trap_cause <= 4'd0;
-            trap_pc    <= 32'b0;
-        end else if (!stall_all && !halted) begin
-            if (mem_fault) begin                // older than anything in EX
-                halted     <= 1'b1;
-                trap_cause <= mem_is_store ? CAUSE_STORE_FAULT : CAUSE_LOAD_FAULT;
-                trap_pc    <= mem_pc;
-            end else if (ex_trap) begin
-                halted     <= 1'b1;
-                trap_cause <= ex_cause;
-                trap_pc    <= ex_pc;
-            end
-        end
-
     // ------------------------------------------------------ hazard logic ---
     rv32i_hazard u_hazard (
         .id_valid(id_valid), .id_use_rs1(id_use_rs1), .id_use_rs2(id_use_rs2),
         .id_rs1(id_rs1), .id_rs2(id_rs2),
         .ex_valid(ex_valid), .ex_is_load(ex_is_load),
         .ex_rd_we(ex_valid && ex_rd_we), .ex_rd(ex_rd),
-        .ex_kill_younger(ex_redirect || (ex_valid && ex_exc_op)),
+        .ex_kill_younger(ex_redirect || ex_irq || (ex_valid && (ex_exc_op || ex_is_mret))),
+        .sys_redirect(sys_redirect),
         .mem_rd_we(mem_valid && mem_rd_we), .mem_rd(mem_rd),
         .mem_wait(mem_wait), .mem_fault(mem_fault),
         .id_fwd_a(id_fwd_a), .id_fwd_b(id_fwd_b),

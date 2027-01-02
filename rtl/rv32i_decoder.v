@@ -19,6 +19,9 @@ module rv32i_decoder (
     output reg         is_lui,
     output reg         is_ecall,
     output reg         is_ebreak,
+    output reg         is_csr,      // CSRRW/S/C and the immediate forms
+    output reg         csr_we,      // CSRRS/C with a zero operand only read
+    output reg         is_mret,
     output reg         illegal
 );
     localparam OP_LUI    = 7'b0110111, OP_AUIPC = 7'b0010111, OP_JAL   = 7'b1101111,
@@ -36,6 +39,18 @@ module rv32i_decoder (
     wire [31:0] imm_u = {instr[31:12], 12'b0};
     wire [31:0] imm_j = {{11{instr[31]}}, instr[31], instr[19:12], instr[20], instr[30:21], 1'b0};
 
+    // CSRs that exist. Top address bits 11 mean read-only.
+    wire [11:0] csr_addr = instr[31:20];
+    reg         csr_exists;
+    always @(*)
+        case (csr_addr)
+            12'h300, 12'h301, 12'h304, 12'h305, 12'h310,    // mstatus misa mie mtvec mstatush
+            12'h340, 12'h341, 12'h342, 12'h343, 12'h344,    // mscratch mepc mcause mtval mip
+            12'hF11, 12'hF12, 12'hF13, 12'hF14, 12'hF15:    // IDs, mconfigptr
+                     csr_exists = 1'b1;
+            default: csr_exists = 1'b0;
+        endcase
+
     always @(*) begin
         imm       = imm_i;
         alu_op    = 4'b0000;        // ADD
@@ -52,6 +67,9 @@ module rv32i_decoder (
         is_lui    = 1'b0;
         is_ecall  = 1'b0;
         is_ebreak = 1'b0;
+        is_csr    = 1'b0;
+        csr_we    = 1'b0;
+        is_mret   = 1'b0;
         illegal   = 1'b0;
 
         case (opcode)
@@ -97,21 +115,26 @@ module rv32i_decoder (
             end
             OP_FENCE:                   // FENCE is a NOP; FENCE.I is not RV32I
                 illegal = (funct3 != 3'b000);
-            OP_SYS: begin               // no CSR support: CSR* are illegal
-                is_ecall  = (instr == 32'h0000_0073);
-                is_ebreak = (instr == 32'h0010_0073);
-                illegal   = !(is_ecall || is_ebreak);
-            end
+            OP_SYS:
+                if (funct3 == 3'b000) begin
+                    is_ecall  = (instr == 32'h0000_0073);
+                    is_ebreak = (instr == 32'h0010_0073);
+                    is_mret   = (instr == 32'h3020_0073);
+                    illegal   = !(is_ecall || is_ebreak || is_mret ||
+                                  (instr == 32'h1050_0073));    // WFI is a NOP
+                end else begin
+                    is_csr    = 1'b1;
+                    use_rs1   = !funct3[2];
+                    rd_we     = 1'b1;
+                    csr_we    = (funct3[1:0] == 2'b01) || (instr[19:15] != 5'd0);
+                    illegal   = (funct3 == 3'b100) || !csr_exists ||
+                                (csr_we && (csr_addr[11:10] == 2'b11));
+                end
             default: illegal = 1'b1;
         endcase
 
-        // No side effects. use_rs1/use_rs2 stay as they are: a needless load-use
-        // stall before the trap is harmless and the fetch enable stays short.
-        if (illegal) begin
-            rd_we = 1'b0;
-            is_load = 1'b0; is_store = 1'b0; is_branch = 1'b0;
-            is_jal = 1'b0; is_jalr = 1'b0;
-        end
+        // The other outputs are not masked when illegal = 1: the core discards
+        // the instruction in EX, and masking here would lengthen the ID path.
     end
 endmodule
 

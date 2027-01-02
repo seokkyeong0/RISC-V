@@ -6,6 +6,9 @@
 //  2. Lockstep: an instruction-set model in this file executes the same program
 //     and every retired instruction and every data-port transfer is compared.
 //  3. Constrained-random programs, checked by the lockstep model.
+//  4. Traps with a handler: CSR instructions, every exception, and interrupts
+//     at every cycle of a program. The model also decides for every instruction
+//     whether it had to be interrupted, so late and spurious ones are errors.
 //
 // Every directed program (except the cycle-count ones) and every random program
 // runs with 0, 1 (AHB-like) and random 0..5 data-port wait states.
@@ -32,12 +35,21 @@ module tb_rv32i_core;
     wire [3:0]  trap_cause;
     logic [31:0] imem_rdata;
 
+    // Interrupt lines. A store to DBASE + 0x400 clears those with wdata = 1.
+    logic irq_t = 1'b0, irq_e = 1'b0;
+    logic irq_random = 1'b0;            // toggle both lines at random
+    int   irq_at = -1;                  // raise irq_which at this cycle
+    logic [1:0] irq_which = 2'b00;      // {external, timer}
+    logic [1:0] tb_mip = 2'b00;         // expected {MEIP, MTIP}
+    always @(posedge clk) tb_mip <= rst_n ? {irq_e, irq_t} : 2'b00;
+
     rv32i_core #(.RESET_PC(32'h0000_0000)) dut (
         .clk(clk), .rst_n(rst_n),
         .imem_en(imem_en), .imem_addr(imem_addr), .imem_rdata(imem_rdata),
         .dmem_req(dmem_req), .dmem_we(dmem_we), .dmem_size(dmem_size),
         .dmem_addr(dmem_addr), .dmem_wdata(dmem_wdata), .dmem_rdata(dmem_rdata),
         .dmem_ready(dmem_ready), .dmem_err(dmem_err),
+        .irq_timer(irq_t), .irq_external(irq_e),
         .halted(halted), .trap_cause(trap_cause), .trap_pc(trap_pc)
     );
 
@@ -104,7 +116,58 @@ module tb_rv32i_core;
     logic [4:0]  r_rd;
     logic [31:0] r_val, r_maddr, r_mdata;
     logic [1:0]  r_msize;
-    int          cov [0:39];    // retired instructions by mnemonic
+    int          cov [0:47];    // retired instructions by mnemonic
+    // CSRs
+    logic        c_mie, c_mpie, c_mtie, c_meie;
+    logic [31:0] c_mtvec, c_mepc, c_mcause, c_mscratch;
+    logic [1:0]  i_mip;         // {MEIP, MTIP} when the instruction left EX
+
+    function automatic logic m_irq_due(input logic [1:0] mip);
+        m_irq_due = c_mie && ((mip[1] && c_meie) || (mip[0] && c_mtie));
+    endfunction
+
+    task automatic iss_reset;
+        m_pc = 0;  c_mie = 0;  c_mpie = 0;  c_mtie = 0;  c_meie = 0;
+        c_mtvec = 0;  c_mepc = 0;  c_mcause = 0;  c_mscratch = 0;
+    endtask
+
+    task automatic iss_enter_trap(input logic [31:0] cause);
+        c_mepc = m_pc;  c_mcause = cause;  c_mpie = c_mie;  c_mie = 0;
+        m_pc = c_mtvec;
+    endtask
+
+    // Returns the old value; ok = 0 for an illegal access.
+    task automatic iss_csr(input logic [31:0] i, a, output logic [31:0] old, output logic ok);
+        logic [31:0] opnd, nv;
+        logic wr;
+        opnd = i[14] ? {27'b0, i[19:15]} : a;
+        wr = (i[13:12] == 2'b01) || (i[19:15] != 0);
+        ok = (i[13:12] != 2'b00) && !(wr && i[31:30] == 2'b11);
+        old = 0;
+        case (i[31:20])
+            12'h300: old = 32'h1800 | (32'(c_mpie) << 7) | (32'(c_mie) << 3);
+            12'h301: old = 32'h4000_0100;
+            12'h304: old = (32'(c_meie) << 11) | (32'(c_mtie) << 7);
+            12'h305: old = c_mtvec;
+            12'h340: old = c_mscratch;
+            12'h341: old = c_mepc;
+            12'h342: old = c_mcause;
+            12'h344: old = (32'(i_mip[1]) << 11) | (32'(i_mip[0]) << 7);
+            12'h310, 12'h343, 12'hF11, 12'hF12, 12'hF13, 12'hF14, 12'hF15: ;
+            default: ok = 0;
+        endcase
+        nv = (i[13:12] == 2'b01) ? opnd : (i[13:12] == 2'b10) ? (old | opnd) : (old & ~opnd);
+        if (ok && wr)
+            case (i[31:20])
+                12'h300: begin c_mpie = nv[7]; c_mie = nv[3]; end
+                12'h304: begin c_meie = nv[11]; c_mtie = nv[7]; end
+                12'h305: c_mtvec = nv & ~32'd3;
+                12'h340: c_mscratch = nv;
+                12'h341: c_mepc = nv & ~32'd3;
+                12'h342: c_mcause = nv & 32'h8000_000F;
+                default: ;
+            endcase
+    endtask
 
     task automatic iss_step;
         logic [31:0] i, a, b, npc, ea, w, val;
@@ -112,7 +175,7 @@ module tb_rv32i_core;
         logic [2:0]  f3;
         int imm_i, imm_s, imm_b, imm_j;
         int c;
-        logic taken;
+        logic taken, ok;
         i = imem[m_pc[13:2]];
         a = m_x[i[19:15]];  b = m_x[i[24:20]];  sa = a;  sb = b;
         f3 = i[14:12];
@@ -165,6 +228,14 @@ module tb_rv32i_core;
             32'b?????????????????000?????0001111: c=37;
             32'h0000_0073: begin c=38; r_trap=1; r_cause=11; end
             32'h0010_0073: begin c=39; r_trap=1; r_cause=3;  end
+            32'h3020_0073: begin c=46; npc = c_mepc; c_mie = c_mpie; c_mpie = 1; end
+            32'h1050_0073: c=47;
+            32'b?????????????????000?????1110011: begin r_trap=1; r_cause=2; end
+            32'b?????????????????????????1110011: begin
+                iss_csr(i, a, val, ok);
+                if (ok) begin c = (f3 < 4) ? 39 + int'(f3) : 38 + int'(f3); r_wr = 1; end  // 40..45
+                else    begin r_trap=1; r_cause=2; end
+            end
             default:       begin r_trap=1; r_cause=2; end
         endcase
 
@@ -229,6 +300,11 @@ module tb_rv32i_core;
     int ev_fwd_mem_a=0, ev_fwd_mem_b=0, ev_fwd_wb_a=0, ev_fwd_wb_b=0, ev_both=0,
         ev_loaduse=0, ev_redirect=0, ev_wait=0, ev_wait_fwd_wb=0, ev_wait_redirect=0,
         ev_back2back=0;
+    int ev_irq=0, ev_irq_taken=0, ev_irq_load=0, ev_irq_store=0, ev_irq_csr=0, ev_irq_stall=0,
+        ev_irq_exc=0, ev_irq_fault=0, ev_irq_loaduse=0, ev_irq_ext=0, ev_irq_after_mret=0, ev_exc=0;
+    int trap_cycle = 0, handler_cycle = 0, n_irq = 0;
+    logic trap_p = 1'b0, trap_irq, wait_handler = 1'b0, mret_p = 1'b0;
+    logic [1:0] trap_mip, mem_mip, wb_mip;
     logic p_done = 1'b0;
     logic [4:0] ex_rs1;                 // rs1 of the instruction in EX
     always @(posedge clk) if (!dut.stall_all) ex_rs1 <= dut.id_rs1;
@@ -249,12 +325,37 @@ module tb_rv32i_core;
         end
     endtask
 
+    // A trap left EX or MEM one cycle ago and everything older has retired now.
+    task automatic check_trap;
+        logic [31:0] cause;
+        if (trap_irq) begin
+            checks++;
+            if (!m_irq_due(trap_mip)) fail($sformatf("interrupt at pc %08x, none is due", m_pc));
+            cause = (trap_mip[1] && c_meie) ? 32'h8000_000B : 32'h8000_0007;
+        end else begin
+            i_mip = trap_mip;
+            iss_step();
+            if (!r_trap) fail($sformatf("pc %08x trapped, model does not", m_pc));
+            if (r_mem) check_transfer();
+            cause = {28'b0, r_cause};
+        end
+        iss_enter_trap(cause);
+        check32("mepc", {dut.u_csr.mepc, 2'b00}, c_mepc);
+        check32("mcause", {dut.u_csr.mcause_irq, 27'b0, dut.u_csr.mcause_code}, c_mcause);
+        check32("handler address", dut.sys_target, c_mtvec);
+        check32("mstatus MPIE, MIE", {30'b0, dut.u_csr.mst_mpie, dut.u_csr.mst_mie}, {30'b0, c_mpie, c_mie});
+        checks++;
+        if (!dut.sys_redirect) fail("no jump to the handler");
+    endtask
+
     always @(posedge clk) begin
         garbage <= $urandom;
         if (!rst_n) begin
             wait_cnt <= next_wait(wait_mode);
             p_wait = 0; p_done = 0; t_wp = 0; t_rp = 0;
             cycle = 0; retired = 0; first_retire = 0; halt_cycle = 0;
+            trap_p = 0; wait_handler = 0; mret_p = 0; n_irq = 0;
+            irq_t <= 0; irq_e <= 0;
         end else begin
             cycle++;
             // --- protocol
@@ -293,6 +394,8 @@ module tb_rv32i_core;
                 retired++;  total_retired++;
                 checks++;
                 if (wb_pc !== m_pc) fail($sformatf("retired pc %08x, model pc %08x", wb_pc, m_pc));
+                if (m_irq_due(wb_mip)) fail($sformatf("pc %08x retired, but an interrupt was due", wb_pc));
+                i_mip = wb_mip;
                 iss_step();
                 if (r_trap) fail($sformatf("pc %08x retired, model traps with cause %0d", wb_pc, r_cause));
                 if ((dut.wb_rd_we && dut.wb_rd != 0) !== r_wr)
@@ -303,7 +406,49 @@ module tb_rv32i_core;
                 end
                 if (r_mem) check_transfer();
             end
-            if (!dut.stall_all) wb_pc = dut.mem_pc;
+            if (!dut.stall_all) begin wb_pc = dut.mem_pc; wb_mip = mem_mip; mem_mip = tb_mip; end
+
+            // --- traps. Without a handler the core halts, see check_final.
+            if (wait_handler && dut.ex_valid) begin handler_cycle = cycle; wait_handler = 0; end
+            if (trap_p) begin
+                checks++;
+                if (halted !== (c_mtvec == 0)) fail("halted does not match mtvec = 0");
+                if (!halted) check_trap();
+            end
+            trap_p = dut.u_csr.trap_valid;  trap_irq = dut.u_csr.trap_is_irq;  trap_mip = tb_mip;
+            if (trap_p) begin
+                if (trap_irq) begin
+                    trap_cycle = cycle;  wait_handler = 1;
+                    n_irq++;  ev_irq++;
+                    if (tb_mip[1])           ev_irq_ext++;
+                    if (dut.ex_redirect)     ev_irq_taken++;
+                    if (dut.ex_is_load)      ev_irq_load++;
+                    if (dut.ex_is_store)     ev_irq_store++;
+                    if (dut.ex_csr_we)       ev_irq_csr++;
+                    if (dut.ex_exc)          ev_irq_exc++;
+                    if (dut.stall_front)     ev_irq_loaduse++;
+                    if (mret_p)              ev_irq_after_mret++;
+                end else begin
+                    ev_exc++;
+                    if (dut.mem_fault && dut.ex_irq) ev_irq_fault++;
+                end
+            end
+            if (dut.stall_all && dut.ex_irq) ev_irq_stall++;
+            if (dut.ex_valid && !dut.stall_all) mret_p = dut.ex_is_mret && !trap_p;
+
+            // --- interrupt lines
+            if (dmem_req && dmem_ready && dmem_we && dmem_addr == DBASE + 32'h400) begin
+                if (dmem_wdata[0]) irq_t <= 0;
+                if (dmem_wdata[1]) irq_e <= 0;
+            end
+            if (cycle == irq_at) begin
+                if (irq_which[0]) irq_t <= 1;
+                if (irq_which[1]) irq_e <= 1;
+            end
+            if (irq_random) begin
+                if ($urandom_range(irq_t ? 9 : 39, 0) == 0) irq_t <= !irq_t;
+                if ($urandom_range(irq_e ? 9 : 59, 0) == 0) irq_e <= !irq_e;
+            end
 
             // --- data memory
             if (dmem_req && dmem_ready) begin
@@ -323,7 +468,11 @@ module tb_rv32i_core;
 
     // --------------------------------------------------------- assembler ---
     int ip;             // next word index
-    localparam logic [31:0] ECALL = 32'h0000_0073, EBREAK = 32'h0010_0073, NOP = 32'h0000_0013;
+    localparam logic [31:0] ECALL = 32'h0000_0073, EBREAK = 32'h0010_0073, NOP = 32'h0000_0013,
+                            MRET = 32'h3020_0073, WFI = 32'h1050_0073;
+    localparam int RW = 1, RS = 2, RC = 3, RWI = 5, RSI = 6, RCI = 7;       // CSR funct3
+    localparam int MSTATUS = 'h300, MIE = 'h304, MTVEC = 'h305, MSCRATCH = 'h340,
+                   MEPC = 'h341, MCAUSE = 'h342, MIP = 'h344;
 
     task automatic e(input logic [31:0] w);  imem[ip] = w;  ip++;  endtask
 
@@ -359,6 +508,10 @@ module tb_rv32i_core;
     function automatic logic [31:0] LW  (input int rd, rs1, imm);  LW   = LD(2, rd, rs1, imm);  endfunction
     function automatic logic [31:0] SW  (input int rs2, rs1, imm); SW   = ST(2, rs2, rs1, imm); endfunction
 
+    function automatic logic [31:0] CSR(input int f3, rd, csr, src);    // src: rs1 or immediate
+        CSR = {csr[11:0], src[4:0], f3[2:0], rd[4:0], 7'b1110011};
+    endfunction
+
     task automatic li(input int rd, input logic [31:0] v);      // always 2 words
         e(LUI(rd, v + 32'h800));
         e(ADDI(rd, rd, int'(v[11:0])));
@@ -379,7 +532,7 @@ module tb_rv32i_core;
             v = 32'hA5A5_0000 + k;
             dmem[k] = v;  m_mem[k] = v;
         end
-        m_pc = 0;
+        iss_reset();
         rst_n = 1'b1;
     endtask
 
@@ -605,8 +758,11 @@ module tb_rv32i_core;
         t_trap(m, "ebreak",           EBREAK, 3);
         t_trap(m, "illegal zero",     32'h0000_0000, 2);
         t_trap(m, "illegal ones",     32'hFFFF_FFFF, 2);
-        t_trap(m, "illegal csrrw",    32'h3400_9173, 2);
-        t_trap(m, "illegal mret",     32'h3020_0073, 2);
+        t_trap(m, "illegal csr",      CSR(RW,2,'h7C0,1), 2);
+        t_trap(m, "illegal csr read", CSR(RS,2,'hC00,0), 2);
+        t_trap(m, "read-only csr",    CSR(RSI,2,'hF14,1), 2);
+        t_trap(m, "illegal csr f3",   CSR(4,2,MSCRATCH,1), 2);
+        t_trap(m, "illegal sret",     32'h1020_0073, 2);
         t_trap(m, "illegal mul",      R(1,0,2,1,1), 2);
         t_trap(m, "illegal sub-sll",  R(32,1,2,1,1), 2);
         t_trap(m, "illegal slli",     I(1,2,1,'h401), 2);
@@ -702,6 +858,144 @@ module tb_rv32i_core;
         xr(3, 10); xm(0, 5);
     endtask
 
+    // ------------------------------------------------ CSRs and trap handler ---
+    task automatic t_csr(input int m);
+        start_program("csr");
+        li(1, 32'h1234_5678); li(2, 32'hF0F0_00FF);
+        e(CSR(RW,3,MSCRATCH,1)); e(CSR(RS,4,MSCRATCH,2)); e(CSR(RC,5,MSCRATCH,1));  // back to back
+        e(CSR(RS,6,MSCRATCH,0));
+        e(CSR(RWI,7,MSCRATCH,21)); e(CSR(RSI,8,MSCRATCH,10)); e(CSR(RCI,9,MSCRATCH,1));
+        e(CSR(RSI,10,MSCRATCH,0)); e(ADD(11,10,10));            // CSR value forwarded
+        e(LUI(31,DBASE)); e(SW(1,31,0)); e(LW(12,31,0)); e(CSR(RW,0,MSCRATCH,12));   // load-use
+        e(CSR(RS,13,MSCRATCH,0));
+        e(ADDI(14,0,-1));
+        e(CSR(RW,0,MSTATUS,0));
+        e(CSR(RW,0,MIE,14));     e(CSR(RS,15,MIE,0));           // WARL fields
+        e(CSR(RW,0,MIE,0));
+        e(CSR(RW,0,MSTATUS,14)); e(CSR(RS,16,MSTATUS,0));
+        e(CSR(RW,0,MSTATUS,0));  e(CSR(RS,17,MSTATUS,0));
+        e(CSR(RW,0,MEPC,14));    e(CSR(RS,18,MEPC,0));
+        e(CSR(RW,0,MCAUSE,14));  e(CSR(RS,19,MCAUSE,0));
+        e(CSR(RW,0,MIP,14));     e(CSR(RS,20,MIP,0));
+        e(CSR(RW,0,MTVEC,14));   e(CSR(RS,21,MTVEC,0)); e(CSR(RW,0,MTVEC,0));
+        e(CSR(RW,0,'h301,0));    e(CSR(RS,22,'h301,0));
+        e(ADDI(23,0,5)); e(CSR(RS,23,'hF14,0)); e(CSR(RW,24,'h343,14)); e(CSR(RS,24,'h343,0));
+        e(WFI); e(EBREAK); run(m, 3, ip-1);
+        xr(4, 32'h1234_5678); xr(5, 32'hF2F4_56FF); xr(6, 32'hE0C0_0087);
+        xr(7, 32'hE0C0_0087); xr(8, 21); xr(9, 31); xr(10, 30); xr(11, 60); xr(13, 32'h1234_5678);
+        xr(15, 32'h880); xr(16, 32'h1888); xr(17, 32'h1800); xr(18, 32'hFFFF_FFFC);
+        xr(19, 32'h8000_000F); xr(20, 0); xr(21, 32'hFFFF_FFFC); xr(22, 32'h4000_0100);
+        xr(23, 0); xr(24, 0);
+    endtask
+
+    // One exception with a handler that logs mcause, mepc and mstatus and
+    // continues behind the faulting instruction.
+    task automatic t_exc(input int m, input string name, input logic [31:0] w, input int cause);
+        start_program({"handled ", name});
+        e(LUI(31, DBASE)); e(ADDI(1,0,64*4)); e(CSR(RW,0,MTVEC,1)); e(ADDI(2,0,11));
+        e(ADDI(4,0,2)); e(LUI(5, 32'h9000_0000)); e(CSR(RSI,0,MSTATUS,8));
+        e(w);                                   // word 7
+        e(ADDI(6,0,66)); e(CSR(RS,7,MSTATUS,0));
+        e(CSR(RW,0,MTVEC,0)); e(EBREAK);
+        ip = 64;
+        e(CSR(RS,10,MCAUSE,0)); e(CSR(RS,11,MEPC,0)); e(CSR(RS,12,MSTATUS,0));
+        e(ADDI(13,11,4)); e(CSR(RW,0,MEPC,13)); e(MRET);
+        e(ADDI(6,0,1));                         // behind MRET: must not run
+        run(m, 3, 11);
+        xr(2, 11); xr(6, 66); xr(10, cause); xr(11, 28); xr(12, 32'h1880); xr(7, 32'h1888);
+    endtask
+
+    // Interrupt raised at cycle k of a program with every kind of instruction.
+    // The handler counts its calls and clears the line with a store right
+    // before MRET, so a request that is seen again after MRET is an error.
+    task automatic t_irq(input int m, input int k, input logic [1:0] which);
+        start_program($sformatf("irq %b at cycle %0d", which, k));
+        e(LUI(31, DBASE)); e(ADDI(1,0,128*4)); e(CSR(RW,0,MTVEC,1)); e(SW(0,31,0));
+        e(LUI(2,32'h1000)); e(ADDI(2,2,-2048+128)); e(CSR(RW,0,MIE,2)); e(ADDI(3,0,0)); e(ADDI(5,0,3));
+        e(CSR(RSI,0,MSTATUS,8));
+        e(LW(4,31,0)); e(ADD(4,4,5)); e(SW(4,31,4)); e(ADDI(3,3,1));            // loop, word 10
+        e(CSR(RCI,0,MSTATUS,8)); e(CSR(RW,0,MSCRATCH,3)); e(CSR(RSI,0,MSTATUS,8));
+        e(JAL(6,8)); e(ADDI(3,0,99)); e(LW(7,31,4)); e(BR(1,3,5,-40));
+        for (int j = 0; j < 80; j++) e(ADDI(8,0,j));
+        e(WFI);
+        e(CSR(RCI,0,MSTATUS,8)); e(CSR(RW,0,MTVEC,0)); e(EBREAK);
+        t_ebreak = ip - 1;
+        ip = 128;
+        e(SW(9,31,'h100)); e(SW(10,31,'h104));
+        e(LW(9,31,0)); e(ADDI(9,9,1)); e(SW(9,31,0));
+        e(CSR(RS,10,MCAUSE,0)); e(SW(10,31,'h108)); e(BR(4,10,0,8)); e(EBREAK);
+        e(I(7,10,10,4)); e(I(5,10,10,2)); e(ADDI(10,10,1));         // cause 7 -> 2, 11 -> 1
+        e(I(4,10,10,3));                                            //       7 -> 1, 11 -> 2
+        e(ADDI(9,31,'h400)); e(LD(4,0,9,0));
+        e(SW(10,9,0)); e(LW(10,31,'h104)); e(LW(9,31,'h100)); e(MRET);
+        irq_at = k;  irq_which = which;
+        run(m, 3, t_ebreak);
+        irq_at = -1;
+        xr(3, 3); xr(8, 79);
+        check32("handler calls", dmem[0], which == 3 ? 2 : 1);
+        check32("last cause", dmem[66], which == 2 ? 32'h8000_000B : 32'h8000_0007);
+    endtask
+    int t_ebreak;
+
+    task automatic t_irq_sweep;
+        for (int k = 2; k < 90; k++) t_irq(0, k, 2'(k % 3 + 1));
+        for (int k = 2; k < 130; k++) t_irq(1, k, 2'((k + 1) % 3 + 1));
+        for (int k = 2; k < 90; k++) t_irq(2, k, 2'(k % 3 + 1));
+    endtask
+
+    // Masked requests, a request that waits for MIE, entry and return cost.
+    task automatic t_irq_misc;
+        start_program("irq masked");
+        e(LUI(31,DBASE)); e(ADDI(1,0,64*4)); e(CSR(RW,0,MTVEC,1)); e(ADDI(5,0,0));
+        e(CSR(RSI,0,MSTATUS,8));                                    // MIE on, mie = 0
+        for (int j = 0; j < 12; j++) e(NOP);
+        e(CSR(RS,6,MIP,0));
+        e(CSR(RCI,0,MSTATUS,8)); e(ADDI(2,0,128)); e(CSR(RW,0,MIE,2)); // mie on, MIE off
+        e(NOP); e(NOP); e(ADDI(5,0,1));
+        e(CSR(RSI,0,MSTATUS,8));                                    // taken before the next one
+        e(ADDI(5,5,10));                                            // word 25
+        e(CSR(RW,0,MTVEC,0)); e(EBREAK);
+        ip = 64; e(ADDI(7,5,0)); e(CSR(RS,8,MEPC,0)); e(CSR(RCI,9,MSTATUS,0)); e(ADDI(10,0,128));
+                 e(CSR(RC,0,MIE,10)); e(MRET);
+        irq_at = 5;  irq_which = 2'b01;
+        run(0, 3, 27);
+        irq_at = -1;
+        check32("interrupts taken", 32'(n_irq), 1);
+        xr(6, 128); xr(7, 1); xr(5, 11); xr(8, 25*4); xr(9, 32'h1880);
+        check32("empty EX cycles before the handler", 32'(handler_cycle - trap_cycle - 1), 3);
+        // without a handler an interrupt halts the core
+        start_program("irq, mtvec = 0");
+        e(ADDI(2,0,128)); e(CSR(RW,0,MIE,2)); e(CSR(RSI,0,MSTATUS,8)); e(JAL(0,0));
+        irq_at = 40;  tests++;  wait_mode = 0;
+        reset_and_init();
+        for (int n = 0; n < 60; n++) @(negedge clk);
+        irq_at = -1;
+        check32("halted on interrupt", {31'b0, halted}, 1);
+        check32("trap_pc", trap_pc, 12);  check32("trap_cause", {28'b0, trap_cause}, 7);
+    endtask
+
+    task automatic t_handler(input int m);
+        t_csr(m);
+        t_exc(m, "ecall", ECALL, 11);              t_exc(m, "ebreak", EBREAK, 3);
+        t_exc(m, "illegal", 32'hFFFF_FFFF, 2);     t_exc(m, "illegal branch", BR(2,0,0,8), 2);
+        t_exc(m, "illegal csr", CSR(RW,2,'hF14,1), 2);
+        t_exc(m, "misaligned lw", LW(2,31,2), 4);  t_exc(m, "misaligned sh", ST(1,1,31,3), 6);
+        t_exc(m, "misaligned jalr", JALR(2,4,0), 0);
+        t_exc(m, "bus error load", LW(2,5,0), 5);  t_exc(m, "bus error store", SW(1,5,0), 7);
+        // bus error while a CSR write, an MRET or a load-use pair is behind it
+        start_program("bus error kills csrw");
+        e(LUI(5, 32'h9000_0000)); e(CSR(RWI,0,MSCRATCH,7)); e(ADDI(1,0,64*4)); e(CSR(RW,0,MTVEC,1));
+        e(LW(2,5,0)); e(CSR(RWI,0,MSCRATCH,9));
+        e(LUI(31,DBASE)); e(SW(2,5,0)); e(LW(3,31,0)); e(ADD(4,3,3));
+        e(SW(2,5,0)); e(MRET);
+        e(CSR(RW,0,MTVEC,0)); e(EBREAK);
+        ip = 64;
+        e(CSR(RS,8,MSCRATCH,0)); e(CSR(RS,9,MEPC,0)); e(ADDI(9,9,4)); e(CSR(RW,0,MEPC,9));
+        e(BR(1,8,10,8)); e(ADDI(9,9,4)); e(CSR(RW,0,MEPC,9)); e(ADDI(11,11,1)); e(MRET);
+        imem[4+7] = NOP;
+        run(m, 3, 13);
+    endtask
+
     // ---------------------------------------------------- random programs ---
     int   kind [0:IWORDS-1];        // 0 plain, 1 branch, 2 jal, 3 auipc, 4 jalr, 5..8 loop
     int   arg  [0:IWORDS-1];
@@ -713,9 +1007,37 @@ module tb_rv32i_core;
         rreg = (rnd(0,9) == 0) ? rnd(9,27) : rnd(0,8);
     endfunction
 
+    // No random writes to mtvec. mepc is safe because the handler is atomic.
+    logic rand_traps = 1'b0;
+    function automatic logic [31:0] rcsr();
+        int f3, a;
+        f3 = rnd(1,6); if (f3 >= 4) f3 = f3 + 1;
+        case (rnd(0, 9))
+            0, 1, 2: a = MSCRATCH;
+            3:       a = MEPC;
+            4:       a = MCAUSE;
+            5:       a = MIP;
+            6, 7:    begin a = MSTATUS; if (rnd(0,3) != 0) return CSR(rnd(0,2) == 0 ? RCI : RSI, rreg(), a, 8); end
+            8:       a = MIE;
+            default: a = 'h301;
+        endcase
+        if (a == MIE) return CSR(RW, rreg(), a, 27);        // x27 = all enabled, mostly
+        rcsr = CSR(f3, rreg(), a, rreg());
+    endfunction
+
     function automatic logic [31:0] rplain();
         int f3, sz, imm;
-        case (rnd(0, 11))
+        case (rnd(0, rand_traps ? 13 : 11))
+            12: rplain = rcsr();
+            13: case (rnd(0, 6))                // exceptions: the handler skips them
+                    0:       rplain = ECALL;
+                    1:       rplain = 32'h0000_0000;
+                    2:       rplain = LW(rreg(), 31, 4*rnd(0,15) + 2);
+                    3:       rplain = ST(1, rreg(), 30, 2*rnd(0,15) + 1);
+                    4:       rplain = LW(rreg(), 0, 64);
+                    5:       rplain = SW(rreg(), 0, 64);
+                    default: rplain = JAL(rreg(), 10);
+                endcase
             0, 1, 2: begin
                 f3 = rnd(0,7);
                 rplain = R(((f3 == 0 || f3 == 5) && rnd(0,1) == 1) ? 32 : 0, f3, rreg(), rreg(), rreg());
@@ -744,13 +1066,14 @@ module tb_rv32i_core;
     endfunction
 
     // x28 jalr base, x29 loop counter, x30/x31 data pointers: never random rd.
-    task automatic t_random(input int seed, input int m);
+    task automatic t_random(input int seed, input int m, input logic traps);
         int n, i, t, f3, cause, dummy;
         dummy = int'($urandom(seed));
-        start_program($sformatf("random seed %0d", seed));
+        start_program($sformatf("random seed %0d%s", seed, traps ? " with traps" : ""));
+        rand_traps = traps;
         n = rnd(60, 300);
         for (i = 0; i < IWORDS; i++) begin kind[i] = 0; arg[i] = 0; end
-        i = 6;
+        i = traps ? 13 : 6;
         while (i < n) begin
             t = rnd(0, 19);
             if (t < 4)       begin kind[i] = 1; i++; end
@@ -769,6 +1092,11 @@ module tb_rv32i_core;
         // Encode
         e(LUI(31, DBASE)); e(ADDI(30, 31, 32)); e(ADDI(29,0,0));
         e(ADDI(28,0,0)); e(LUI(1, $urandom)); e(ADDI(2,0,rnd(-2048,2047)));
+        if (traps) begin                    // handler behind the program
+            li(3, 4*(n+12)); e(CSR(RW,0,MTVEC,3));
+            li(27, 32'h880); e(CSR(RW,0,MIE,27));
+            e(CSR(RSI,0,MSTATUS,8));
+        end
         while (ip < n) begin
             t = ip + rnd(1, 6);
             if (t > n) t = n;
@@ -785,6 +1113,7 @@ module tb_rv32i_core;
                 default: e(rplain());
             endcase
         end
+        if (traps) begin e(CSR(RCI,0,MSTATUS,8)); e(CSR(RW,0,MTVEC,0)); n += 2; end
         case (rnd(0, 7))
             0:       begin e(ECALL);        cause = 11; end
             1:       begin e(32'hFFFF_FFFF); cause = 2;  end
@@ -796,7 +1125,17 @@ module tb_rv32i_core;
             default: begin e(EBREAK);       cause = 3;  end
         endcase
         for (i = 0; i < 4; i++) e(SW(31,31,4*i));   // must never execute
+        if (traps) begin
+            ip = n + 10;
+            e(CSR(RW,5,MSCRATCH,5));        // swap, log mcause
+            e(CSR(RS,5,MCAUSE,0)); e(SW(5,31,'h200));
+            e(BR(4,5,0,16));                // exception: return behind it
+            e(CSR(RS,5,MEPC,0)); e(ADDI(5,5,4)); e(CSR(RW,0,MEPC,5));
+            e(CSR(RW,5,MSCRATCH,5)); e(MRET);
+        end
+        irq_random = traps;
         run(m, cause, n);
+        irq_random = 1'b0;  rand_traps = 1'b0;
     endtask
 
     // -------------------------------------------------------------- main ---
@@ -813,28 +1152,42 @@ module tb_rv32i_core;
             $dumpfile("tb_rv32i_core.vcd"); $dumpvars(0, tb_rv32i_core);
         end
         for (int k = 0; k < 32; k++) m_x[k] = 0;
-        for (int k = 0; k < 40; k++) cov[k] = 0;
+        for (int k = 0; k < 48; k++) cov[k] = 0;
 
         for (int m = 0; m < 3; m++) begin
             t_alu(m); t_upper_x0(m); t_branches(m); t_jumps(m); t_memory(m);
             t_forwarding(m); t_load_use(m); t_flush(m); t_loop(m); t_traps(m);
+            t_handler(m);
         end
         t_far();
         t_timing();
         t_reset();
+        t_irq_sweep();
+        t_irq_misc();
         $display("directed: %0d programs, %0d checks, %0d errors", tests, checks, errors);
 
         for (int s = 0; s < seeds; s++)
-            for (int m = 0; m < 3; m++) t_random(seed0 + s, m);
+            for (int m = 0; m < 3; m++) begin
+                t_random(seed0 + s, m, 1'b0);
+                t_random(seed0 + s, m, 1'b1);
+            end
 
         tname = "coverage";
-        for (int k = 0; k < 40; k++) need($sformatf("instruction class %0d", k), cov[k]);
+        for (int k = 0; k < 48; k++) need($sformatf("instruction class %0d", k), cov[k]);
         need("EX/MEM -> branch rs1", ev_fwd_mem_a);  need("EX/MEM -> branch rs2", ev_fwd_mem_b);
         need("MEM/WB -> branch rs1", ev_fwd_wb_a);   need("MEM/WB -> store data", ev_fwd_wb_b);
         need("double match", ev_both);               need("load-use", ev_loaduse);
         need("redirect", ev_redirect);               need("bus wait", ev_wait);
         need("wait with WB forward", ev_wait_fwd_wb); need("wait with redirect in EX", ev_wait_redirect);
         need("back-to-back transfers", ev_back2back);
+        need("handled exception", ev_exc);            need("external interrupt", ev_irq_ext);
+        need("interrupted jump", ev_irq_taken);       need("interrupted load", ev_irq_load);
+        need("interrupted store", ev_irq_store);      need("interrupted CSR write", ev_irq_csr);
+        need("interrupt during bus wait", ev_irq_stall);
+        need("interrupt over exception", ev_irq_exc); need("bus error over interrupt", ev_irq_fault);
+        need("interrupted load-use", ev_irq_loaduse); need("interrupt right after MRET", ev_irq_after_mret);
+        $display("traps: %0d exceptions, %0d interrupts (jump %0d, load %0d, store %0d, CSR %0d, over exception %0d, after MRET %0d)",
+                 ev_exc, ev_irq, ev_irq_taken, ev_irq_load, ev_irq_store, ev_irq_csr, ev_irq_exc, ev_irq_after_mret);
         $display("events: load-use %0d, redirect %0d, wait cycles %0d, wait+WB-fwd %0d, wait+redirect %0d",
                  ev_loaduse, ev_redirect, ev_wait, ev_wait_fwd_wb, ev_wait_redirect);
         $display("total: %0d programs, %0d instructions retired, %0d checks, %0d errors",

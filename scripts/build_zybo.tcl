@@ -1,11 +1,15 @@
 # Synthesis, implementation and bitstream for the Zybo Z7-20.
 #   vivado -mode batch -source scripts/build_zybo.tcl
+# To build another program into the instruction memory, set imem_hex first:
+#   set imem_hex sw/irq_demo.hex       (default: sw/imem_init.hex)
 # Results go to build/vivado/zybo. Stops before the bitstream if timing fails.
 set root [file normalize [file join [file dirname [info script]] ..]]
 set out  $root/build/vivado/zybo
 file mkdir $out
 # imem.v opens "imem_init.hex" relative to the working directory
-file copy -force $root/sw/imem_init.hex $out/imem_init.hex
+if {![info exists imem_hex]} { set imem_hex sw/imem_init.hex }
+file copy -force [file join $root $imem_hex] $out/imem_init.hex
+puts "Instruction memory: $imem_hex"
 cd $out
 
 create_project -in_memory -part xc7z020clg400-1

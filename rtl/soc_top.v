@@ -5,7 +5,8 @@
 //   rv32i_core + imem + ahb_lite_bus + SRAM / GPIO / Timer / UART
 //  - clk 는 CLK_HZ 의 단일 클럭, rst_n 은 비동기 assert / 동기 deassert.
 //    클럭 생성과 리셋 동기화는 보드 최상위(zybo_z7_top)가 맡는다.
-//  - 코어에 인터럽트가 없으므로 Timer/UART irq 는 밖으로만 내보낸다.
+//  - 인터럽트: timer_irq -> 코어의 timer 인터럽트(mcause 7),
+//    uart_irq -> external 인터럽트(mcause 11). 관찰용으로 밖에도 내보낸다.
 //-----------------------------------------------------------------------------
 module soc_top #(
     parameter         CLK_HZ     = 100_000_000,
@@ -28,7 +29,7 @@ module soc_top #(
     output wire                  timer_irq,
     output wire                  uart_irq,
 
-    output wire                  halted,             // 트랩으로 코어 정지
+    output wire                  halted,             // 핸들러 없이(mtvec = 0) 트랩이 나서 코어 정지
     output wire [3:0]            trap_cause,
     output wire [31:0]           trap_pc
 );
@@ -54,6 +55,7 @@ module soc_top #(
         .dmem_req(dmem_req), .dmem_we(dmem_we), .dmem_size(dmem_size),
         .dmem_addr(dmem_addr), .dmem_wdata(dmem_wdata),
         .dmem_rdata(dmem_rdata), .dmem_ready(dmem_ready), .dmem_err(dmem_err),
+        .irq_timer(timer_irq), .irq_external(uart_irq),
         .halted(halted), .trap_cause(trap_cause), .trap_pc(trap_pc)
     );
 

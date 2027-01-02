@@ -27,11 +27,11 @@ zybo_z7_top (보드)                       constraints/zybo_z7_20.xdc
 | 스위치 0~3 | GPIO [7:4] | 입력 |
 | 버튼 1~3 | GPIO [10:8] | 입력, 누르면 1, 디바운스 없음 |
 | 버튼 0 | 리셋 | |
-| LED6 빨강 | `halted` | 코어가 트랩으로 정지하면 켜짐. 너무 밝아서 듀티 1/8 |
+| LED6 빨강 | `halted` | 핸들러 없이 트랩이 나서 코어가 정지하면 켜짐. 너무 밝아서 듀티 1/8 |
 | Pmod JE2 (W16) | `uart_txd` | |
 | Pmod JE3 (J15) | `uart_rxd` | 내부 풀업 |
 
-GPIO [15:11]은 0으로 읽힙니다. Timer와 UART의 `irq`는 코어에 인터럽트가 없어 연결하지 않았습니다.
+GPIO [15:11]은 0으로 읽힙니다. Timer와 UART의 `irq`는 코어의 인터럽트 입력에 연결되어 있습니다([interrupts.md](interrupts.md)).
 
 보드의 USB-UART는 PS 전용 핀(MIO 48, 49)에 있어 PL에서 쓸 수 없습니다. JE의 핀 순서는 Digilent Pmod USBUART를 윗줄(JE1~JE6)에 꽂는 경우에 맞췄습니다. 다른 어댑터는 3.3 V 신호인지 확인하고 JE2를 어댑터의 RX에, JE3을 TX에, GND를 GND에 연결하세요.
 
@@ -46,6 +46,8 @@ GPIO [15:11]은 0으로 읽힙니다. Timer와 UART의 `irq`는 코어에 인터
 - 버튼 1을 누르는 동안 LED에 스위치 값이 나옵니다.
 
 다른 프로그램은 `scripts/build_sw.sh 소스.c`로 빌드합니다(`riscv64-unknown-elf-gcc` 필요). 문자열 상수와 전역 변수는 이 SoC에서 쓸 수 없으므로 링크 단계에서 오류가 납니다.
+
+인터럽트로 동작하는 데모(`sw/irq_demo.c`)와 그 빌드 방법은 [interrupts.md](interrupts.md)에 있습니다.
 
 ## 시뮬레이션과 비트스트림
 
@@ -62,6 +64,8 @@ Vivado GUI에서는 다음과 같이 추가합니다.
 4. Simulation source: `tb/tb_zybo_z7_top.sv`. hex 경로가 저장소 최상위 기준이므로 xsim에서는 `DEMO_HEX`와 `FAULT_HEX` 매크로에 절대 경로를 주세요. `tb/xilinx_prims_sim.sv`는 Vivado의 MMCM과 이름이 겹치므로 추가하지 마세요.
 
 ## 검증 결과
+
+아래 보드 결과와 타이밍은 인터럽트를 추가하기 전 설계의 것입니다. 추가한 뒤의 결과는 [interrupts.md](interrupts.md)에 있습니다.
 
 | 항목 | 도구 | 결과 |
 |---|---|---|

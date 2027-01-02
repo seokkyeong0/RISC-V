@@ -12,6 +12,8 @@ verilator)
     verilator --binary --timing -Wno-fatal -Wno-WIDTH --top-module tb_rv32i_core \
         -Mdir "$out/v" tb/tb_rv32i_core.sv rtl/rv32i_*.v > "$out/build.log" 2>&1 ||
         { cat "$out/build.log"; exit 1; }
+    # Verilator takes the seed of $urandom from its own plusarg
+    for a in "$@"; do case $a in +SEED=*) set -- "$@" "+verilator+seed+${a#+SEED=}" ;; esac; done
     "$out/v/Vtb_rv32i_core" "$@" > "$out/run.log" || true ;;
 *)
     case $mode in

@@ -15,7 +15,8 @@ module tb_core_bus_smoke;
 
     rv32i_core dut (.clk, .rst_n, .imem_en, .imem_addr, .imem_rdata,
         .dmem_req, .dmem_we, .dmem_size, .dmem_addr, .dmem_wdata,
-        .dmem_rdata, .dmem_ready, .dmem_err, .halted, .trap_cause, .trap_pc);
+        .dmem_rdata, .dmem_ready, .dmem_err, .irq_timer(1'b0), .irq_external(1'b0),
+        .halted, .trap_cause, .trap_pc);
     imem #(.INIT_FILE("sw/prog.hex")) u_imem (.clk, .imem_en, .imem_addr, .imem_rdata);
     ahb_lite_bus u_bus (.HCLK(clk), .HRESETn(rst_n),
         .dmem_req, .dmem_we, .dmem_size, .dmem_addr, .dmem_wdata,
